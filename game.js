@@ -24,14 +24,15 @@
   let spawn = 0, scroll = 0;
   let board = 0, jump = 0, slide = 0, stun = 0;
   let flightLanding=0,landingHold=0;
-  let last = 0, frame = 0;
+  let last = null, frame = 0, pendingFrame = null;
   let best = 0,oldBest=0,newRecord=false,recordFlash=0,runId=null,activeBonus=null,cooldown=0,bonusPending=false,revived=false,invulnerable=0,fallTime=0,sequence=0;
   let storageBlocked=false;
-  const storeError=e=>{storageBlocked=true;if(state==='playing')togglePause();if(state!=='menu'){state='paused';showOverlay('SAUVEGARDE À VÉRIFIER','RECHARGER LE JEU');msg.textContent='Course arrêtée pour préserver les données. Recharge le jeu pour récupérer les événements en attente.';}document.querySelector('#notice').textContent='Sauvegarde : '+e.message;};
+  const storeError=e=>{NRAudio.pause?.();storageBlocked=true;if(state==='playing')togglePause();if(state!=='menu'){state='paused';showOverlay('SAUVEGARDE À VÉRIFIER','RECHARGER LE JEU');msg.textContent='Course arrêtée pour préserver les données. Recharge le jeu pour récupérer les événements en attente.';}document.querySelector('#notice').textContent='Sauvegarde : '+e.message;};
   const persist=p=>p.catch(storeError);
-  let collectedFragments=[],wordToast='',wordToastTime=0;
+  let collectedFragments=[],wordToast='',wordToastTime=0,shieldFeedback=0,airPickupFeedback=0;
   let magnet=0, surcharge=0, propulsion=0, chargeReady=true, wave=0, safeLane=1;
-  let runStats={jumps:0, dodges:0};
+  const newRunStats=()=>({jumps:0,dodges:0,waves:0,armSlides:0,cleanGardens:0});
+  let runStats=newRunStats(), gardenProgress=null;
   const duration=k=>8+NRProfile.levels[k]*2;
   const hazards=NRTrack.hazards;
 
@@ -125,34 +126,121 @@
     return { left: CX - m.half, right: CX + m.half, y: m.y, half: m.half };
   }
 
+  // The maintenance shuttle is limited to this isolated, hand-built trial.
+  const TRIAL_END=NRStore.armTrial?229:NRStore.waveTrial?224:518, SHUTTLE_PACE=1.80;
+  const trialIntro='Trois navettes arrivent de face. Guette leurs phares. Essai court, sans bonus ni sauvegarde.';
+  function trialCourse(){
+    const add=(at,type,route,oncoming=false)=>{
+      const pace=oncoming?SHUTTLE_PACE:1;
+      objects.push({id:++sequence,type,lane:route,z:2.4-at*.5*pace,shuttle:oncoming,pace,hit:false});
+    };
+    add(112,'container',1,true);add(112,'laser',2);
+    add(252,'container',0,true);add(252,'barrier',2);
+    add(396,'container',2,true);add(396,'container',0);add(396,'laser',1);
+  }
+
+  const lockIntro='Guette les voyants. Une voie reste libre : glisse sous le laser si tu veux les fragments. Essai sans sauvegarde.';
+  function lockCourse(){
+    for(const [at,door,beam] of [[114,1,2],[253,0,1],[395,2,0]]){
+      const z=2.4-at*.5;
+      objects.push(
+        {id:++sequence,type:'container',lane:door,z,security:'gate',phase:0,hit:false},
+        {id:++sequence,type:'laser',lane:beam,z,security:'scan',phase:0,hit:false},
+        {id:++sequence,type:'crystal',lane:beam,z,height:.65,requiresSlide:true,value:5,hit:false}
+      );
+    }
+  }
+
+  const waveIntro='Bleu : passage sûr. Orange : prends les fragments, puis change de voie avant que le sol cède.';
+  function waveCourse(beats=[[76,1,0],[116,0,1],[156,1,2],[196,2,1]],base=0){
+    // Each safe lane is adjacent to the previous one. The amber crystals pass
+    // just before the cut; the player can leave immediately or risk waiting.
+    for(const [at,risk,safe] of beats){
+      const z=2.4-(base+at-dist)*.5, length=7.2, dark=3-risk-safe;
+      objects.push(
+       {id:++sequence,type:'gap',lane:risk,z,length,waveTile:'risk',phase:0,open:false,hit:false},
+       {id:++sequence,type:'gap',lane:dark,z,length,waveTile:'dark',open:true,hit:false},
+       {id:++sequence,type:'cue',lane:safe,z,length,waveTile:'safe',hit:false},
+       {id:++sequence,type:'crystal',lane:risk,z:z+10.2,value:3,hit:false}
+      );
+    }
+  }
+
+  const armIntro='Le bras s’allume avant de balayer deux voies. Prends l’autre voie ou glisse au moment du passage.';
+  function irrigationCourse(beats=[[85,-1],[165,1]],base=0){
+    for(const [at,side] of beats)
+      objects.push({id:++sequence,type:'irrigator',lane:1,z:2.4-(base+at-dist)*.5,side,hit:false});
+  }
+
+  // Authors' pocket inside the one continuous route. The procedural spawner
+  // hands it a clear stretch before the first collapse and after the last arm.
+  // Distances are absolute, so boost speed never overlaps an authored hazard
+  // with a procedural row. One entry per circuit, also after a resurrection.
+  let gardensLap=-1;
+  const GARDENS_START=1360,GARDENS_RESUME=1860;
+  function gardenStretch(z){
+    const encounter=dist+(2.4-z)*2, lap=Math.floor(encounter/NRTrack.circuitLength);
+    const base=lap*NRTrack.circuitLength,local=encounter-base;
+    if(local<GARDENS_START||local>=GARDENS_RESUME-1e-6)return 0;
+    if(lap!==gardensLap){
+      gardensLap=lap;
+      waveCourse([[1460,0,1],[1500,1,2],[1540,2,1],[1580,1,0]],base);
+      irrigationCourse([[1700,-1],[1794,1]],base);
+      safeLane=0;
+    }
+    return Math.max(.001,(base+GARDENS_RESUME-encounter)/2);
+  }
+
   async function reset() {
-    if(!window.NR3D){msg.textContent='Le rendu 3D n’est pas disponible. Active l’accélération graphique du navigateur, puis recharge le jeu.';return;}
+    if(!window.NR3D){NRAudio.pause?.();msg.textContent='Le rendu 3D n’est pas disponible. Active l’accélération graphique du navigateur, puis recharge le jeu.';return;}
     if(state==='starting')return;state='starting';try{await NRStore.ready;runId=await NRStore.start();}catch(e){state='menu';storeError(e);return;}
     oldBest=NRStore.read().best;best=oldBest;newRecord=false;recordFlash=0;cooldown=0;activeBonus=null;bonusPending=false;revived=false;invulnerable=0;sequence=0;fallTime=0;NRAudio.unlock();
     window.CJGameIntegration?.suspend();
     lane = px = 1;
-    dist = score = orbs = scroll = frame = 0;
-    objects = [];
-    collectedFragments=[]; wordToast='';wordToastTime=0; wave=0; safeLane=1; magnet=surcharge=propulsion=0; chargeReady=true; runStats={jumps:0,dodges:0};
-    let nextZ=-26;while(nextZ>-150)nextZ-=spawnObj(nextZ);
+    dist=NRStore.practiceStart||0;scroll=dist/50;score=orbs=frame=0;
+    objects = [];gardensLap=-1;
+    collectedFragments=[]; wordToast='';wordToastTime=shieldFeedback=airPickupFeedback=0; wave=0; safeLane=1; magnet=surcharge=propulsion=0; chargeReady=true; runStats=newRunStats();gardenProgress=null;
+    let nextZ=-26;if(NRStore.armTrial)irrigationCourse();else if(NRStore.waveTrial)waveCourse();else if(NRStore.lockTrial)lockCourse();else if(NRStore.shuttleTrial)trialCourse();else while(nextZ>-150)nextZ-=spawnObj(nextZ);
     speed = 0.34;
     spawn = Math.max(0,-150-nextZ);
     board = jump = slide = stun = 0;flightLanding=landingHold=0;
     state = 'playing';
     overlay.classList.add('hidden');
-    document.querySelector('#bonus-controls').classList.remove('hidden');
+    document.querySelector('#bonus-controls').classList.toggle('hidden',NRStore.shortTrial);
     pauseBtn.classList.remove('hidden');
-    last = performance.now();
-    requestAnimationFrame(loop);
+    restartClock();
   }
 
   async function finish(){
-    if(state==='over'||state==='finishing')return;state='finishing';CJGameIntegration?.suspend();
-    try{await NRStore.flush();await NRStore.finish(runId,Math.floor(dist),runStats);best=NRStore.read().best;state='over';showOverlay('COURSE TERMINÉE','REJOUER');msg.innerHTML=`<div class="results"><span>Distance<strong>${Math.floor(dist)} m</strong></span><span>Score<strong>${Math.floor(score)}</strong></span><span>Fragments sécurisés<strong>${orbs} ◈</strong></span><span>Portefeuille<strong>${NRProfile.wallet} ◈</strong></span></div>`;pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');}catch(e){state='paused';storeError(e);}
+    if(state==='over'||state==='finishing')return;state='finishing';NRAudio.pause?.();CJGameIntegration?.suspend();
+    try{await NRStore.flush();await NRStore.finish(runId,Math.floor(dist),runStats);best=NRStore.read().best;state='over';showOverlay(NRStore.shortTrial?(dist>=TRIAL_END?'SECTEUR FRANCHI':'PASSAGE MANQUÉ'):'COURSE TERMINÉE','REJOUER');
+    if(NRStore.armTrial){msg.textContent=dist>=TRIAL_END?'Les deux bras sont derrière toi.':'Glisse au passage du bras, ou quitte sa portée.';pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');return;}
+    if(NRStore.waveTrial){msg.textContent=dist>=TRIAL_END?'Vague traversée · '+orbs+' fragments sur 12.':'Le sol a cédé sous tes pieds. La voie bleue reste ouverte.';pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');return;}
+    if(NRStore.lockTrial){msg.textContent=dist>=TRIAL_END?'Verrouillage franchi · '+orbs+' fragments sur 15.':'Le volet bloque la voie. Le laser se passe en glissant, ou tu peux prendre la voie libre.';pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');return;}
+    if(NRStore.shuttleTrial){msg.textContent=dist>=TRIAL_END?'Les trois navettes sont derrière toi.':'Repère les phares et libère la voie avant la navette.';pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');return;}
+    msg.innerHTML=`<div class="results"><span>Distance<strong>${Math.floor(dist)} m</strong></span><span>Score<strong>${Math.floor(score)}</strong></span><span>Fragments sécurisés<strong>${orbs} ◈</strong></span><span>Portefeuille<strong>${NRProfile.wallet} ◈</strong></span></div>`;pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');}catch(e){state='paused';storeError(e);}
   }
-  async function death(fall=false){if(state!=='playing')return;if(activeBonus)cooldown=5;activeBonus=null;board=magnet=propulsion=0;flightLanding=landingHold=0;objects=objects.filter(o=>!o.aerial);CJGameIntegration?.suspend();if(fall){state='falling';fallTime=.5;return;}await offerRevive();}
+  function followGardenProgress(previous,next,shield){
+    if(NRStore.shortTrial)return;
+    const lap=Math.floor(next/NRTrack.circuitLength),base=lap*NRTrack.circuitLength;
+    if(gardenProgress&&gardenProgress.lap!==lap){
+      if(gardenProgress.clean&&!shield)runStats.cleanGardens++;
+      gardenProgress=null;
+    }
+    if(previous<base+1380&&next>=base+1380)gardenProgress={lap,clean:true,waveClean:true};
+    if(!gardenProgress)return;
+    if(shield)gardenProgress.clean=false;
+    if(previous<base+1595&&next>=base+1595&&gardenProgress.waveClean)runStats.waves++;
+  }
+  function markGardenFall(){
+    if(!gardenProgress)return;
+    gardenProgress.clean=false;
+    const local=dist-gardenProgress.lap*NRTrack.circuitLength;
+    if(local>=1440&&local<1595)gardenProgress.waveClean=false;
+  }
+  async function death(fall=false){if(state!=='playing')return;markGardenFall();NRAudio.pause?.();if(activeBonus)cooldown=5;activeBonus=null;board=magnet=propulsion=0;flightLanding=landingHold=0;objects=objects.filter(o=>!o.aerial);CJGameIntegration?.suspend();if(fall){state='falling';fallTime=.5;return;}await offerRevive();}
   async function offerRevive(){state='checking';try{await NRStore.flush();if(!revived&&NRStore.read().wallet>=50){state='dead';showOverlay('UNE SECONDE CHANCE','REVENIR · 50 ◈');msg.innerHTML='<p>Reprends à la même distance avec 2 secondes de protection.</p><button id="refuse-revive">Terminer la course</button>';document.querySelector('#refuse-revive').onclick=()=>finish();}else finish();}catch(e){state='paused';storeError(e);}}
-  async function resurrect(){if(state!=='dead'||bonusPending)return;bonusPending=true;try{if(!await NRStore.revive(runId)){bonusPending=false;return finish();}revived=true;invulnerable=2;objects=objects.filter(o=>(!hazards.includes(o.type)&&o.type!=='cue')||o.z<-30||o.z>9);jump=slide=0;flightLanding=landingHold=0;state='playing';overlay.classList.add('hidden');last=performance.now();requestAnimationFrame(loop);}catch(e){storeError(e);}finally{bonusPending=false;}}
+  async function resurrect(){if(state!=='dead'||bonusPending)return;bonusPending=true;try{if(!await NRStore.revive(runId)){bonusPending=false;return finish();}revived=true;invulnerable=2;objects=objects.filter(o=>(!hazards.includes(o.type)&&o.type!=='cue'&&o.type!=='irrigator')||o.z<-30||o.z>9);jump=slide=0;flightLanding=landingHold=0;state='playing';overlay.classList.add('hidden');NRAudio.unlock();restartClock();}catch(e){storeError(e);}finally{bonusPending=false;}}
   function showOverlay(title,label){
     overlay.classList.toggle('arcade-home',state==='menu');
     document.querySelector('#screen-title').textContent=title;
@@ -162,7 +250,7 @@
     document.querySelector('#run-hud').classList.add('hidden');document.querySelector('#direction-controls').classList.add('hidden');
     btn.textContent=label; overlay.classList.remove('hidden');refreshMenu();
   }
-  async function activateBonus(type){if(state!=='playing'||activeBonus||cooldown>0||bonusPending)return false;bonusPending=true;try{if(!await NRStore.consume(runId,crypto.randomUUID(),type))return false;activeBonus={type,time:type==='propulsion'?4+NRProfile.levels.propulsion:duration(type)};if(type==='propulsion')spawnAirFragments();NRProfile.sound(650);return true;}catch(e){storeError(e);return false;}finally{bonusPending=false;}}
+  async function activateBonus(type){if(state!=='playing'||activeBonus||cooldown>0||bonusPending)return false;bonusPending=true;try{if(!await NRStore.consume(runId,crypto.randomUUID(),type))return false;activeBonus={type,time:type==='propulsion'?4+NRProfile.levels.propulsion:duration(type)};if(type==='surge'&&gardenProgress)gardenProgress.clean=false;if(type==='propulsion')spawnAirFragments();NRProfile.sound(650);return true;}catch(e){storeError(e);return false;}finally{bonusPending=false;}}
   // Runtime-only flight state. Persisted board/propulsion keys and levels are unchanged.
   const AIR_RUSH_SPEED=1.45;
   function spawnAirFragments(){
@@ -175,7 +263,9 @@
   function landingIsClear(advance){
     // Check all lanes plus a reaction margin after the .28-second descent.
     const ahead=advance+Math.min(.86,.36+dist/5200)*25*.75;
-    return !objects.some(o=>{if(o.destroyed||!hazards.includes(o.type))return false;const half=o.type==='gap'?o.length/2:['crate','container'].includes(o.type)?1.13:.35;return o.z+half>=2.4-ahead&&o.z-half<=2.4;});
+    return !objects.some(o=>{if(o.destroyed)return false;
+      if(o.type==='irrigator')return !o.hit&&o.z>=2.4-ahead-1.6&&o.z<=3.4;
+      if(!hazards.includes(o.type))return false;const half=o.type==='gap'?o.length/2:['crate','container'].includes(o.type)?1.13:.35;return o.z+half>=2.4-ahead&&o.z-half<=2.4;});
   }
   const activateBoost=()=>activateBonus('propulsion');
   function control(direction) {
@@ -215,13 +305,12 @@
 
   btn.addEventListener('click', () => {
     if(storageBlocked){location.reload();return;}if(['starting','checking','finishing','falling'].includes(state)||bonusPending)return;
-    if(state==='dead'){resurrect();return;}NRAudio.unlock();
+    if(state==='dead'){NRAudio.unlock();resurrect();return;}NRAudio.unlock();
     if (state === 'paused') {
       window.CJGameIntegration?.suspend();
       state = 'playing';
       overlay.classList.add('hidden');
-      last = performance.now();
-      requestAnimationFrame(loop);
+      restartClock();
     } else {
       reset();
     }
@@ -231,45 +320,70 @@
     window.CJGameIntegration?.suspend();
     if (state === 'playing') {
       state = 'paused';
+      NRAudio.pause?.();
       showOverlay('COURSE EN PAUSE','REPRENDRE');
       msg.textContent='Prends une respiration. La cité t’attend.';
     } else if (state === 'paused') {
       state = 'playing';
+      NRAudio.unlock();
       overlay.classList.add('hidden');
-      last = performance.now();
-      requestAnimationFrame(loop);
+      restartClock();
     }
   }
 
   pauseBtn.addEventListener('click', togglePause);
 
   // Each row has a reachable route, sometimes requiring a signalled jump or slide.
-  function spawnObj(z=-150){const row=NRTrack.row({distance:dist,wave,safe:safeLane,z,speed});safeLane=row.safe;for(const item of row.items)objects.push({...item,safe:row.safe,routeAction:row.action,pattern:row.pattern,rowId:wave,id:++sequence,hit:false});if(wave%4===0){const w=NRProfile.currentWord();const available=[...w.letters].map((letter,slot)=>({letter,slot,wordId:NRProfile.word.completed})).filter(o=>!NRProfile.word.found[o.slot]&&!objects.some(p=>p.type==='letter'&&!p.hit&&p.wordId===o.wordId&&p.slot===o.slot));if(available.length)objects.push({lane:safeLane,z:z-13,type:'letter',hit:false,id:++sequence,...available[0]});}wave++;return row.spacing;}
+  function spawnObj(z=-150){const special=gardenStretch(z);if(special>0)return special;const row=NRTrack.row({distance:dist,wave,safe:safeLane,z,speed});safeLane=row.safe;for(const item of row.items)objects.push({...item,safe:row.safe,routeAction:row.action,pattern:row.pattern,rowId:wave,id:++sequence,hit:false});if(wave%4===0){const w=NRProfile.currentWord();const available=[...w.letters].map((letter,slot)=>({letter,slot,wordId:NRProfile.word.completed})).filter(o=>!NRProfile.word.found[o.slot]&&!objects.some(p=>p.type==='letter'&&!p.hit&&p.wordId===o.wordId&&p.slot===o.slot));if(available.length)objects.push({lane:safeLane,z:z-13,type:'letter',hit:false,id:++sequence,...available[0]});}wave++;return row.spacing;}
   function update(dt){
     if(bonusPending&&state==='playing')return;
     if(state==='falling'){fallTime-=dt;if(fallTime<=0)offerRevive();return;}
-    wordToastTime=Math.max(0,wordToastTime-dt);recordFlash=Math.max(0,recordFlash-dt);invulnerable=Math.max(0,invulnerable-dt);collectedFragments=collectedFragments.filter(f=>(f.time-=dt)>0);px+=(lane-px)*Math.min(1,dt*15);
+    wordToastTime=Math.max(0,wordToastTime-dt);shieldFeedback=Math.max(0,shieldFeedback-dt);airPickupFeedback=Math.max(0,airPickupFeedback-dt);recordFlash=Math.max(0,recordFlash-dt);invulnerable=Math.max(0,invulnerable-dt);collectedFragments=collectedFragments.filter(f=>(f.time-=dt)>0);px+=(lane-px)*Math.min(1,dt*15);
+    const shieldBeforeStep=activeBonus?.type==='surge';
     if(activeBonus){activeBonus.time-=dt;if(activeBonus.time<=0){if(activeBonus.type==='propulsion'){flightLanding=.28;landingHold=1.25;objects=objects.filter(o=>!o.aerial);}activeBonus=null;cooldown=5;}}else cooldown=Math.max(0,cooldown-dt);
     board=activeBonus?.type==='board'?activeBonus.time:0;magnet=activeBonus?.type==='magnet'?activeBonus.time:0;propulsion=activeBonus?.type==='propulsion'?activeBonus.time:0;surcharge=0;
     speed=Math.min(.86,.36+dist/5200)*(propulsion>0?AIR_RUSH_SPEED:board>0?1.12+NRProfile.levels.board*.012:1);const advance=dt*speed*25;
     if(flightLanding>0){if(landingHold>0&&!landingIsClear(advance)){landingHold=Math.max(0,landingHold-dt);if(landingHold===0)flightLanding=0;}else{landingHold=0;flightLanding=Math.max(0,flightLanding-dt);}}
     const inAir=propulsion>0||flightLanding>0;
-    const previousDistance=dist;dist+=advance*2;score+=advance*10;scroll+=dt*speed;frame+=dt*10;jump=Math.max(0,jump-dt);slide=Math.max(0,slide-dt);
+    const previousDistance=dist;dist+=advance*2;score+=advance*10*(board>0?1.5:1);scroll+=dt*speed;frame+=dt*10;jump=Math.max(0,jump-dt);slide=Math.max(0,slide-dt);
     if(!newRecord&&dist>oldBest){newRecord=true;recordFlash=3;}
     for(let milestone=Math.floor(previousDistance/1000)+1;milestone<=Math.floor(dist/1000);milestone++){orbs+=5;persist(NRStore.credit(runId,'distance:'+milestone,5));}
-    spawn-=advance;while(spawn<=0)spawn+=spawnObj(-150-advance-spawn);
-    for(const o of objects){const previous=o.z;o.z+=advance;o.travel=(o.travel||0)+advance;const olane=o.type.startsWith('drone')?NRTrack.droneX(o):o.lane,delta=Math.abs(px-olane),close=delta<.40,crossing=previous<2.4&&o.z>=2.4;
+    if(!NRStore.shortTrial){spawn-=advance;while(spawn<=0)spawn+=spawnObj(-150-advance-spawn);}
+    for(const o of objects){const previous=o.z;o.z+=advance*(o.pace||1);o.travel=(o.travel||0)+advance;
+      if(o.shuttle&&!o.warned&&o.z>=-52&&o.z<2.4){o.warned=true;NRProfile.sound(235);}
+      if(o.security){
+        o.phase=o.security==='gate'?clamp((o.z+28)/17,0,1):clamp((o.z+25)/16,0,1);
+        if(o.security==='gate'&&!o.warned&&o.z>=-43&&o.z<2.4){o.warned=true;NRProfile.sound(185);}
+      }const olane=o.type.startsWith('drone')?NRTrack.droneX(o):o.lane,delta=Math.abs(px-olane),close=delta<.40,crossing=previous<2.4&&o.z>=2.4;
+      if(o.waveTile==='risk'){
+        const front=o.z+o.length/2;
+        o.phase=clamp((front+29)/26,0,1);o.open=o.phase>=1;
+        if(!o.warned&&o.phase>0){o.warned=true;NRAudio.duck?.();NRProfile.sound(205);}
+      }
+      if(o.type==='irrigator'){
+        if(!o.warned&&o.z>-38){o.warned=true;NRAudio.duck?.();NRProfile.sound(245);}
+        const worldX=(px-1)*3.66;
+        if(!o.hit&&o.warned&&(NRTrack.irrigationContact(NRTrack.irrigationArm(o),worldX)||
+          NRTrack.irrigationContact(NRTrack.irrigationArm(o,(previous+o.z)*.5),worldX))){
+          if(slide>.08||invulnerable>0||airLift()>4.0){if(slide>.08&&invulnerable<=0&&airLift()<=4.0&&!NRStore.shortTrial)runStats.armSlides++;o.hit=true;runStats.dodges++;score+=10;}
+          else if(activeBonus?.type==='surge'){activeBonus=null;cooldown=5;o.hit=true;shieldFeedback=.95;NRProfile.sound(160);}
+          else{death(false);return;}
+        }
+        continue;
+      }
       if(o.type==='cue')continue;
       const airborne=jump>0&&Math.sin((.85-jump)/.85*Math.PI)>.48;
       const insideHazard=Math.abs(o.z-2.4)<=(['crate','container'].includes(o.type)?1.13:.35);
-      const insideGap=o.type==='gap'&&o.z-o.length/2<=2.4&&o.z+o.length/2>=2.4;
-      if(hazards.includes(o.type)&&(o.type==='gap'||!o.hit)&&(((crossing||insideHazard)&&close&&o.type!=='gap')||(insideGap&&close))){const avoided=inAir||invulnerable>0||(['crate','barrier','droneLow','gap'].includes(o.type)&&airborne)||(['laser','droneHigh'].includes(o.type)&&slide>.08);
+      const insideGap=o.type==='gap'&&(!o.waveTile||o.open)&&o.z-o.length/2<=2.4&&o.z+o.length/2>=2.4;
+      if(hazards.includes(o.type)&&(!o.security||o.phase>=.999)&&(o.type==='gap'||!o.hit)&&(((crossing||insideHazard)&&close&&o.type!=='gap')||(insideGap&&close))){const avoided=inAir||invulnerable>0||(['crate','barrier','droneLow','gap'].includes(o.type)&&airborne)||(['laser','droneHigh'].includes(o.type)&&slide>.08);
         if(avoided){if(o.type!=='gap'&&!inAir)o.hit=true;if(!o.dodged){o.dodged=true;runStats.dodges++;score+=10;}}
-        else if(activeBonus?.type==='surge'&&o.type!=='gap'){activeBonus=null;cooldown=5;invulnerable=0;o.hit=true;o.destroyed=true;NRProfile.sound(160);}
+        else if(activeBonus?.type==='surge'&&o.type!=='gap'){activeBonus=null;cooldown=5;invulnerable=0;o.hit=true;o.destroyed=true;shieldFeedback=.95;NRProfile.sound(160);}
         else{death(o.type==='gap');return;}
       }else if(crossing&&!o.hit&&hazards.includes(o.type)){if(!inAir)o.hit=true;runStats.dodges++;if(delta<.72&&!inAir&&invulnerable<=0)persist(NRStore.near(runId,'near:'+o.id).then(ok=>{if(ok)orbs++;}));}
-      if(!o.hit&&!hazards.includes(o.type)&&((crossing&&close&&(o.type!=='crystal'||(o.aerial?propulsion>0:!inAir&&(magnet>0||(!o.requiresJump&&!o.requiresSlide)||(o.requiresJump&&airborne)||(o.requiresSlide&&slide>.08)))))||(magnet>0&&o.type==='crystal'&&!o.aerial&&!inAir&&o.z>-7&&o.z<2.4))){o.hit=true;if(o.type==='crystal'){const amount=o.value||1;orbs+=amount;persist(NRStore.credit(runId,'fragment:'+o.id,amount));if(magnet>0){const q=projectWorld((o.lane-1)*3.66,o.height||1.05,o.z);if(q)collectedFragments.push({x:q.x,y:q.y,time:.45});}NRProfile.sound(900);}else if(o.type==='letter')persist(NRProfile.collectLetter(o).then(result=>{if(result){wordToast=result;wordToastTime=4;}}));else if(NRStore.types.includes(o.type))persist(NRStore.pickup(runId,'pickup:'+o.id,o.type).then(ok=>{if(ok){wordToast='Bonus ajouté au stock · à équiper pour la prochaine course';wordToastTime=3;}}));}
+      if(!o.hit&&!hazards.includes(o.type)&&((crossing&&close&&(o.type!=='crystal'||(o.aerial?propulsion>0:!inAir&&(magnet>0||(!o.requiresJump&&!o.requiresSlide)||(o.requiresJump&&airborne)||(o.requiresSlide&&slide>.08)))))||(magnet>0&&o.type==='crystal'&&!o.aerial&&!inAir&&o.z>-(8.5+NRProfile.levels.magnet*.3)&&o.z<2.4))){o.hit=true;if(o.type==='crystal'){const amount=o.value||1;orbs+=amount;if(o.aerial)airPickupFeedback=.6;persist(NRStore.credit(runId,'fragment:'+o.id,amount));if(magnet>0){const q=projectWorld((o.lane-1)*3.66,o.height||1.05,o.z);if(q)collectedFragments.push({x:q.x,y:q.y,time:.45});}NRProfile.sound(900);}else if(o.type==='letter')persist(NRProfile.collectLetter(o).then(result=>{if(result){wordToast=result;wordToastTime=4;}}));else if(NRStore.types.includes(o.type))persist(NRStore.pickup(runId,'pickup:'+o.id,o.type).then(ok=>{if(ok){wordToast='Bonus ajouté au stock';wordToastTime=3;}}));}
     }objects=objects.filter(o=>o.z<12);updateBonusControls();
+    followGardenProgress(previousDistance,dist,shieldBeforeStep);
+    if(NRStore.shortTrial&&dist>=TRIAL_END)finish();
   }
   function updateBonusControls(){
     const remaining=runId?NRProfile.runs[runId]?.remaining:{},names={magnet:'Aimant',board:'Impulsion spectrale',surge:'Bouclier Surge',propulsion:'Rush aérien'};
@@ -283,6 +397,11 @@
   }
 
   function background() {
+    if(state!=='menu'&&window.NRAtmosphere){
+      const horizon=projectWorld(0,0,-240);
+      window.NRAtmosphere.draw(ctx,W,H,horizon?.y??H*.48,dist);
+      return;
+    }
     const g = ctx.createLinearGradient(0, 0, 0, H);
     g.addColorStop(0, '#080816');
     g.addColorStop(0.42, '#160c33');
@@ -504,13 +623,13 @@
 
   function entities(){
     for(const o of objects.slice().sort((a,b)=>a.z-b.z)){
-      if((o.hit&&!hazards.includes(o.type))||o.destroyed||o.z>12)continue;
+      if(o.type==='irrigator'||(o.hit&&!hazards.includes(o.type))||o.destroyed||o.z>12)continue;
       if(o.type==='letter'&&(o.wordId!==NRProfile.word.completed||NRProfile.word.found[o.slot]))continue;
       if(window.NR3D&&hazards.includes(o.type)&&!o.type.startsWith('drone'))continue;
       const pos=projectWorld((o.lane-1)*3.66,o.type==='crystal'?(o.height||1.05):o.type==='letter'?1.05:0,o.z);if(!pos)continue;
       const size=95*Math.max(o.aerial?.035:.12,Math.min(2.2,pos.scale));
       if(o.type==='cue'){continue;
-      }else if(o.type.startsWith('drone')){const q=projectWorld((NRTrack.droneX(o)-1)*3.66,o.type==='droneLow'?1:2.5,o.z);if(!q)continue;const h=120*q.scale,ds=imageSize('drone',h);draw('drone',q.x-ds.w/2,q.y-h/2,ds.w,h);text(o.type==='droneLow'?'↑':'↓',q.x,q.y-h*.6,Math.max(12,h*.3),'center',o.type==='droneLow'?'#67efff':'#ff6fdc');if(o.z<-25)text((Math.floor((o.travel+6)/24)%2===0?'→':'←'),q.x,q.y+h*.8,Math.max(12,h*.25),'center','#ffe399');
+      }else if(o.type.startsWith('drone')){const q=projectWorld((NRTrack.droneX(o)-1)*3.66,o.type==='droneLow'?1:2.5,o.z);if(!q)continue;const h=120*q.scale,ds=imageSize('drone',h);draw('drone',q.x-ds.w/2,q.y-h/2,ds.w,h);if(o.z<-25)text((Math.floor((o.travel+6)/24)%2===0?'→':'←'),q.x,q.y+h*.8,Math.max(12,h*.25),'center','#ffe399');
       }else if(o.type==='crystal'){
         ctx.save();ctx.translate(pos.x,pos.y);ctx.shadowColor=o.aerial?'#45d9ff':'#e84cff';ctx.shadowBlur=NRProfile.options.quality==='low'||o.aerial?0:18;
         ctx.beginPath();ctx.moveTo(0,-size*.55);ctx.lineTo(size*.28,0);ctx.lineTo(0,size*.4);ctx.lineTo(-size*.28,0);ctx.closePath();ctx.fillStyle=o.aerial?'#63f1ff':o.value===5?'#eaa33d':'#c42af1';ctx.fill();ctx.strokeStyle='#ffe0ff';ctx.lineWidth=Math.max(1,size*.025);ctx.stroke();ctx.beginPath();ctx.moveTo(0,-size*.55);ctx.lineTo(0,size*.4);ctx.lineTo(size*.28,0);ctx.stroke();ctx.restore();
@@ -548,7 +667,20 @@
       ctx.globalAlpha=1-t*.5;ctx.strokeStyle='#dd5aff';ctx.lineWidth=2;ctx.beginPath();ctx.moveTo(fx-8,fy);ctx.lineTo(fx,fy-15);ctx.lineTo(fx+8,fy);ctx.lineTo(fx,fy+12);ctx.closePath();ctx.stroke();
     }
     ctx.globalAlpha=1;
-    if(NRProfile.pet==='cat'&&img.catSheet.complete&&img.catSheet.naturalWidth){const index=collectedFragments.length?1:Math.floor(frame/3)%4;drawSprite(img.catSheet,NRSPRITES.cat.frames[index],cx,cy+35,75*NRSPRITES.cat.frames[index][3]/NRSPRITES.cat.frames[0][3]);ctx.restore();return;}
+    if(NRProfile.pet==='cat'&&img.catSheet.complete&&img.catSheet.naturalWidth){
+      if(!reducedSpeedMotion.matches){
+        const trail=NRProfile.options.quality==='low'?2:4, side=x>CX?-1:1;
+        for(let i=0;i<trail;i++){
+          const phase=(frame*.11+i/trail)%1, px=cx-side*(10+25*phase), py=cy+23+35*phase;
+          ctx.globalAlpha=.7*(1-phase);ctx.fillStyle=i%2?'#e98dff':'#ffce87';
+          ctx.beginPath();ctx.ellipse(px,py,4.7*(1-phase)+1,(1-phase)*2.1+1,-side*.5,0,Math.PI*2);ctx.fill();
+        }
+      }
+      ctx.globalAlpha=1;
+      const index=collectedFragments.length?1:Math.floor(frame/2.5)%4;
+      const bound=reducedSpeedMotion.matches?0:Math.sin(frame*.92)*(collectedFragments.length?7:3);
+      drawSprite(img.catSheet,NRSPRITES.cat.frames[index],cx,cy+35-bound,75*NRSPRITES.cat.frames[index][3]/NRSPRITES.cat.frames[0][3]);ctx.restore();return;
+    }
     ctx.translate(cx,cy);ctx.shadowColor='#6debff';ctx.shadowBlur=NRProfile.options.quality==='low'?0:15;
     ctx.fillStyle='#152943';ctx.strokeStyle='#64eaff';ctx.lineWidth=2.5;
     ctx.beginPath();ctx.roundRect(-25,-33,50,39,12);ctx.fill();ctx.stroke();
@@ -564,10 +696,39 @@
     if(!image?.complete||!image.naturalWidth||!rect)return;
     const width=height*rect[2]/rect[3];ctx.drawImage(image,rect[0],rect[1],rect[2],rect[3],x-width*anchor,feet-height,width,height);
   }
+  // The passing lights live at the edges: the road, controls and hitboxes
+  // keep their exact projection. Progress is based on distance, never FPS.
+  const reducedSpeedMotion=matchMedia('(prefers-reduced-motion: reduce)');
+  function peripheralPace(){
+    if(state!=='playing'||reducedSpeedMotion.matches)return;
+    const flying=propulsion>0, riding=board>0, low=NRProfile.options.quality==='low';
+    const level=clamp((speed-.36)/.49,0,1);
+    const heat=flying?1:riding?Math.max(.60,level):.27+level*.43;
+    const count=low?3:flying?7:riding?6:5;
+    const period=flying?6.6:riding?8.3:10.4;
+    const track=scroll*25/period;
+    const tint=flying?'#7fefff':riding?'#ffc078':'#a3aaff';
+    ctx.save();ctx.strokeStyle=tint;ctx.lineCap='round';
+    for(let side of [-1,1]){
+      for(let i=0;i<count;i++){
+        const phase=(track+i/count+(side===1?.37:0))%1;
+        const fade=Math.min(1,phase*5,(1-phase)*4);
+        const y=H*(.39+.61*phase*phase);
+        const x=CX+side*W*(.353+.139*phase);
+        const length=H*(.013+.069*heat)*(.27+.73*phase);
+        const x2=x+side*length*.45,y2=y+length;
+        ctx.globalAlpha=fade*(.085+.28*heat)*(low?.76:1);
+        ctx.lineWidth=Math.max(.85,W*(.0011+.0030*phase*heat));
+        ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x2,y2);ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
   // Bounded screen-space wake behind the feet. No particle pool, timers, blur
   // or randomness: appearance follows actual pace and the current animation.
   function speedWake(){
-    if(state!=='playing')return;
+    if(state!=='playing'||reducedSpeedMotion.matches)return;
     const level=Math.max(board>0?.65:airLift()>0?.8:0,clamp((speed-.36)/.6548,0,1)),low=NRProfile.options.quality==='low';
     const arc=jump>0?Math.sin((.85-jump)/.85*Math.PI):0;
     const lift=(airLift()>0?airLift():arc*3.6)+(board>0?.25:0);
@@ -580,8 +741,8 @@
     for(let i=0;i<count;i++){
       const phase=((scroll*4.5+i*.237)%1),side=i%2?1:-1;
       const x=foot.x+side*(9+phase*14)*scale,y=feet+(5+phase*32)*scale;
-      const length=(5+level*24)*(airLift()>0?3.2:slide>0?.75:1)*scale;
-      ctx.strokeStyle=i%2?'#b755ff':'#66edff';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+side*length*.3,y+length);ctx.stroke();
+      const length=(5+level*24)*(airLift()>0?3.2:board>0?1.85:slide>0?.75:1)*scale;
+      ctx.strokeStyle=airLift()>0?(i%2?'#76c9ff':'#69fff3'):board>0?(i%2?'#e684ff':'#ffd09b'):(i%2?'#b755ff':'#66edff');ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x+side*length*.3,y+length);ctx.stroke();
     }
     ctx.restore();
   }
@@ -617,15 +778,24 @@
   }
 
   function hud() {
+    const feedback=document.getElementById('course-feedback');
+    const feedbackLabel=flightLanding>0?'Retour au sol':invulnerable>0?'Protection · '+Math.ceil(invulnerable)+' s':
+      shieldFeedback>0?'Surge · Choc absorbé':airPickupFeedback>0?'Rush · +1 fragment':
+      board>0?'Impulsion · Points de distance ×1,5':magnet>0?'Aimant · Portée renforcée':'';
+    if(feedback&&feedback.textContent!==feedbackLabel){feedback.textContent=feedbackLabel;feedback.classList.toggle('hidden',!feedbackLabel);}
+
     const visible=['playing','falling'].includes(state)&&overlay.classList.contains('hidden');
     for(const id of ['run-hud','direction-controls'])document.getElementById(id).classList.toggle('hidden',!visible);
     document.getElementById('hud-distance').textContent=Math.floor(dist)+' m';
     document.getElementById('hud-best').textContent=best+' m';
     document.getElementById('hud-fragments').textContent='◈ '+orbs;
     document.getElementById('hud-score').textContent=Math.floor(score);
+    const districtLabel=document.getElementById('hud-district');
+    const districtName=NRStore.armTrial?'Serres · Arrosage':NRStore.waveTrial?'Serres · Vague noire':NRStore.lockTrial?'Usine · Verrouillage':NRStore.shuttleTrial?'Secteur industriel · Essai navette':NRTrack.districtAt?.(dist)?.name;
+    if(districtLabel&&districtName&&districtLabel.textContent!==districtName)districtLabel.textContent=districtName;
     const status=document.getElementById('record-status');status.textContent=newRecord?'NOUVEAU RECORD !':'Record : encore '+Math.max(0,Math.floor(oldBest-dist)+1)+' m';status.classList.toggle('record-flash',recordFlash>0);
     document.getElementById('record-progress').value=Math.min(1,dist/Math.max(1,oldBest));
-    if(wordToastTime>0){ctx.fillStyle='#121832e8';if(document.body.classList.contains('mobile-course')){ctx.fillRect(30,210,W-60,58);text(wordToast,CX,247,Math.min(wordToast.length>45?20:25,(W-70)/Math.max(1,wordToast.length)*1.5),'center','#ffe3a3');}else{ctx.fillRect(80,275,740,58);text(wordToast,450,312,wordToast.length>45?20:25,'center','#ffe3a3');}}
+    if(wordToastTime>0&&visible){ctx.fillStyle='#121832e8';if(document.body.classList.contains('mobile-course')){ctx.fillRect(30,210,W-60,58);text(wordToast,CX,247,Math.min(wordToast.length>45?20:25,(W-70)/Math.max(1,wordToast.length)*1.5),'center','#ffe3a3');}else{ctx.fillRect(80,275,740,58);text(wordToast,450,312,wordToast.length>45?20:25,'center','#ffe3a3');}}
   }
 
   let viewMobile=null,viewDirty=true;
@@ -652,6 +822,7 @@
     background();
     road();
     scenery();
+    peripheralPace();
     entities();
     if(state==='menu')window.NRHomeArt?.paint(c,img,NRProfile.character);
     speedWake();
@@ -659,17 +830,33 @@
     hud();
   }
 
-  function loop(now) {
-    if (!['playing','falling'].includes(state)) return;
-    window.CJGameIntegration?.tick(now, 'runner');
-    const dt = Math.min(0.045, (now - last) / 1000 || 0.016);
-    last = now;
-    update(dt);
-    render();
-    if (['playing','falling'].includes(state)) requestAnimationFrame(loop);
+  function scheduleFrame(){
+    if(pendingFrame===null)pendingFrame=requestAnimationFrame(loop);
   }
 
-  window.NRGame={preview(){if(state!=='playing')render();},home(){if(state==='playing')return;state='menu';showOverlay('LA CITÉ T’ATTEND','JOUER');msg.textContent='Trois voies. Une cité. Repousse tes limites.';pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');render();},activateBoost};
+  function restartClock(){
+    // The first browser frame can be timestamped before the start/resume tap.
+    // Use timestamps from the same clock, and keep only one frame queued.
+    last=null;
+    scheduleFrame();
+  }
+
+  function loop(now) {
+    pendingFrame=null;
+    if (state!=='playing'&&state!=='falling') return;
+    if(Number.isFinite(now)){
+      const dt=last===null?0:Math.min(.045,Math.max(0,(now-last)/1000));
+      if(last===null||now>last)last=now;
+      if(dt>0){
+        window.CJGameIntegration?.tick(now, 'runner');
+        update(dt);
+      }
+    }
+    render();
+    if (state==='playing'||state==='falling') scheduleFrame();
+  }
+
+  window.NRGame={preview(){if(state!=='playing')render();},home(){if(state==='playing')return;state='menu';showOverlay('LA CITÉ T’ATTEND','JOUER');msg.textContent=NRStore.armTrial?armIntro:NRStore.waveTrial?waveIntro:NRStore.lockTrial?lockIntro:NRStore.shuttleTrial?trialIntro:NRStore.practice?'Essai des bonus · 3 de chaque par course, sans sauvegarde.':'Trois voies. Une cité. Repousse tes limites.';pauseBtn.classList.add('hidden');document.querySelector('#bonus-controls').classList.add('hidden');render();},activateBoost};
   document.querySelectorAll('[data-bonus]').forEach(b=>{
     let origin=null,moved=false,pointerHandled=false;
     b.addEventListener('pointerdown',e=>{origin={id:e.pointerId,x:e.clientX,y:e.clientY};moved=false;pointerHandled=false;if(e.pointerType==='touch'&&document.body.classList.contains('mobile-course'))try{b.setPointerCapture(e.pointerId);}catch{}});
@@ -684,5 +871,10 @@
   for(const event of ['blur','pagehide'])window.addEventListener(event,()=>{if(state==='playing')togglePause();});document.addEventListener('visibilitychange',()=>{if(document.hidden&&state==='playing')togglePause();});
   objects=[{lane:0,z:-18,type:'crate',hit:false},{lane:2,z:-34,type:'laser',hit:false},{lane:1,z:-57,type:'container',hit:false},...Array.from({length:6},(_,i)=>({lane:1,z:-12-i*4,type:'crystal',hit:false}))];
   objects.push({lane:2,z:-15,type:'letter',hit:false,...NRProfile.nextLetter()});
+  if(NRStore.armTrial){msg.textContent=armIntro;document.getElementById('screen-title').textContent='BRAS D’IRRIGATION';}
+  else if(NRStore.waveTrial){msg.textContent=waveIntro;document.getElementById('screen-title').textContent='LA VAGUE NOIRE';}
+  else if(NRStore.lockTrial){msg.textContent=lockIntro;document.getElementById('screen-title').textContent='PROTOCOLE VERROUILLAGE';}
+  else if(NRStore.shuttleTrial){msg.textContent=trialIntro;document.getElementById('screen-title').textContent='NAVETTES DE MAINTENANCE';}
+  else if(NRStore.practice){msg.textContent=NRStore.practiceMax?'Essai sans sauvegarde · 3 de chaque, tous au niveau max.':'Essai des bonus · 3 de chaque par course, sans sauvegarde.';document.getElementById('screen-title').textContent='ENTRAÎNEMENT BONUS';}
   render();
 })();

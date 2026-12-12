@@ -15,3 +15,9 @@ body.mobile-course #bonus-controls button{width:48px;height:48px;min-height:48px
 body.mobile-course #bonus-controls svg{width:26px;height:26px}
 body.mobile-course .bonus-count{font-size:11px;right:2px;top:0}
 @media(orientation:landscape){body.mobile-course .hud-stats{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}body.mobile-course #run-hud{right:74px;width:min(75vw,620px);padding-right:4px}body.mobile-course #bonus-controls{left:auto;right:max(8px,env(safe-area-inset-right));transform:none;gap:8px}}
+
+#pause svg{display:block;margin:auto;pointer-events:none}
+#course-feedback{position:absolute;top:calc(100% + 6px);left:0;padding:5px 10px;color:#d9faff;background:#111b34eb;border:1px solid #5ccadd;border-radius:20px;font-size:12px;line-height:1.15;white-space:nowrap;pointer-events:none}
+#course-feedback.hidden{display:none}
+
+#hud-district{color:#bdcbee;font-size:11px;letter-spacing:.025em;margin:3px 0 1px;line-height:1.15}
